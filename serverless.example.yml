@@ -1,0 +1,238 @@
+service: stac-server
+
+provider:
+  name: aws
+  runtime: nodejs22.x
+  stage: ${opt:stage, 'dev'}
+  region: ${opt:region, 'us-west-2'}
+  # uncomment this if using a bucket that already exists for deployment files
+  # deploymentBucket:
+  #   name: my-deployment-bucket
+  logs:
+    restApi:
+      executionLogging: false
+      fullExecutionData: false
+      accessLogging: false
+      format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","caller":"$context.identity.caller","useragent" : "$context.identity.userAgent","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","resourcePath":"$context.resourcePath","status":"$context.status","protocol":"$context.protocol","responseLength":"$context.responseLength"}'
+  environment:
+    STAC_ID: "stac-server"
+    STAC_TITLE: "STAC API"
+    STAC_DESCRIPTION: "A STAC API using stac-server"
+    LOG_LEVEL: debug
+    STAC_DOCS_URL: https://stac-utils.github.io/stac-server/
+    OPENSEARCH_HOST:
+      Fn::GetAtt: [OpenSearchInstance, DomainEndpoint]
+    ENABLE_TRANSACTIONS_EXTENSION: false
+    OPENSEARCH_CREDENTIALS_SECRET_ID: ${self:service}-${self:provider.stage}-opensearch-user-creds
+    # comment STAC_API_ROOTPATH if deployed with a custom domain
+    STAC_API_ROOTPATH: "/${self:provider.stage}"
+    # PRE_HOOK: ${self:service}-${self:provider.stage}-preHook
+    # API_KEYS_SECRET_ID: ${self:service}-${self:provider.stage}-api-keys
+    # POST_HOOK: ${self:service}-${self:provider.stage}-postHook
+    # Uncomment this and edit the value if you will be subscribing to post-ingest SNS
+    # notifications and need correct link hrefs in published the records or if you need to
+    # override the default behavior of inferring the STAC API URL from request headers.
+    # STAC_API_URL: "https://some-stac-server.example.com"
+    CORS_ORIGIN: "https://ui.example.com"
+    CORS_CREDENTIALS: true
+    # CORS_METHODS: "GET,HEAD,PUT,PATCH,POST,DELETE"
+    # CORS_HEADERS: "X-Custom-Header,Authorization"
+    
+    # Extensions Configuration
+    # ENABLE_CONTEXT_EXTENSION: false  # Deprecated - adds deprecated STAC-API context extension to responses
+    # ENABLE_THUMBNAILS: false  # Enable thumbnail asset endpoints
+    
+    # Authorization Configuration
+    # ENABLE_FILTER_AUTHX: false  # Enable CQL2 filter-based authorization
+    # ENABLE_COLLECTIONS_AUTHX: false  # Enable collection-based authorization
+    
+    # Advanced Index Management
+    # COLLECTION_TO_INDEX_MAPPINGS: '{"collection1":"shared-index","collection2":"shared-index"}'
+    
+    # Asset Proxy Environment Variables
+    # ASSET_PROXY_BUCKET_OPTION: "NONE"  # Options: NONE, ALL, ALL_BUCKETS_IN_ACCOUNT, LIST
+    # ASSET_PROXY_BUCKET_LIST: "bucket1,bucket2,bucket3"  # Required only when ASSET_PROXY_BUCKET_OPTION is LIST
+    # ASSET_PROXY_URL_EXPIRY: 300  # Pre-signed URL expiry in seconds (default: 300)
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Resource: "arn:aws:es:${aws:region}:${aws:accountId}:domain/*"
+          Action: "es:*"
+        - Effect: Allow
+          Action:
+            - sqs:GetQueueUrl
+            - sqs:SendMessage
+            - sqs:ReceiveMessage
+            - sqs:DeleteMessage
+          Resource:
+            Fn::GetAtt: [ingestQueue, Arn]
+        - Effect: Allow
+          Action:
+            - sns:Publish
+          Resource:
+            Fn::GetAtt: [postIngestTopic, TopicArn]
+        - Effect: Allow
+          Action: s3:GetObject
+          Resource: "arn:aws:s3:::usgs-landsat/*"
+        - Effect: Allow
+          Resource: arn:aws:secretsmanager:${aws:region}:${aws:accountId}:secret:${self:provider.environment.OPENSEARCH_CREDENTIALS_SECRET_ID}-*
+          Action: secretsmanager:GetSecretValue
+        # - Effect: Allow
+        #   Action: lambda:InvokeFunction
+        #   Resource: arn:aws:lambda:${aws:region}:${aws:accountId}:function:${self:service}-${self:provider.stage}-preHook
+        # - Effect: Allow
+        #   Action: secretsmanager:GetSecretValue
+        #   Resource: arn:aws:secretsmanager:${aws:region}:${aws:accountId}:secret:${self:service}-${self:provider.stage}-api-keys-*
+        # - Effect: Allow
+        #   Action: lambda:InvokeFunction
+        #   Resource: arn:aws:lambda:${aws:region}:${aws:accountId}:function:${self:service}-${self:provider.stage}-postHook
+
+package:
+  individually: true
+
+functions:
+  api:
+    description: stac-server API Lambda
+    handler: index.handler
+    package:
+      artifact: dist/api/api.zip
+    events:
+      - http:
+          method: ANY
+          path: "/"
+          cors: true
+      - http:
+          method: ANY
+          path: "{proxy+}"
+          cors: true
+  ingest:
+    description: stac-server Ingest Lambda
+    handler: index.handler
+    memorySize: 512
+    timeout: 60
+    environment:
+      POST_INGEST_TOPIC_ARN: !Ref postIngestTopic
+      # ENABLE_INGEST_ACTION_TRUNCATE: false  # Enables destructive truncate action
+    package:
+      artifact: dist/ingest/ingest.zip
+    events:
+      - sqs:
+          arn:
+            Fn::GetAtt: [ingestQueue, Arn]
+  # preHook:
+  #   description: stac-server pre-hook Lambda
+  #   handler: index.handler
+  #   memorySize: 512
+  #   timeout: 25
+  #   package:
+  #     artifact: dist/pre-hook/pre-hook.zip
+
+  # postHook:
+  #   description: stac-server post-hook Lambda
+  #   handler: index.handler
+  #   memorySize: 512
+  #   timeout: 25
+  #   package:
+  #     artifact: dist/post-hook/post-hook.zip
+
+resources:
+  Description: A STAC API running on stac-server
+  Resources:
+    ingestTopic:
+      Type: AWS::SNS::Topic
+      Properties:
+        TopicName: ${self:service}-${self:provider.stage}-ingest
+    postIngestTopic:
+      # After a collection or item is ingested, the status of the ingest (success
+      # or failure) along with details of the collection or item are sent to this
+      # SNS topic. To take future action on items after they are ingested
+      # suscribe an endpoint to this topic
+      Type: AWS::SNS::Topic
+      Properties:
+        TopicName: ${self:service}-${self:provider.stage}-post-ingest
+    deadLetterQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: ${self:service}-${self:provider.stage}-dead-letter-queue
+    ingestQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        VisibilityTimeout: 120
+        ReceiveMessageWaitTimeSeconds: 5
+        QueueName: ${self:service}-${self:provider.stage}-queue
+        RedrivePolicy:
+          deadLetterTargetArn: !GetAtt deadLetterQueue.Arn
+          maxReceiveCount: 2
+    ingestQueuePolicy:
+      Type: AWS::SQS::QueuePolicy
+      Properties:
+        Queues:
+          - !Ref ingestQueue
+        PolicyDocument:
+          Statement:
+            - Sid: allow-sqs-sendmessage
+              Effect: Allow
+              Principal:
+                AWS: "*"
+              Action: SQS:SendMessage
+              Resource: !GetAtt ingestQueue.Arn
+              Condition:
+                ArnEquals:
+                  aws:SourceArn: !Ref ingestTopic
+    ingestSubscription:
+      Type: AWS::SNS::Subscription
+      Properties:
+        Endpoint: !GetAtt ingestQueue.Arn
+        Protocol: sqs
+        Region: "${aws:region}"
+        TopicArn: !Ref ingestTopic
+    OpenSearchInstance:
+      Type: AWS::OpenSearchService::Domain
+      DeletionPolicy: Retain
+      UpdateReplacePolicy: Retain
+      UpdatePolicy:
+        EnableVersionUpgrade: true
+      Properties:
+        DomainName: ${self:service}-${self:provider.stage}
+        EBSOptions:
+          EBSEnabled: true
+          VolumeType: gp3
+          VolumeSize: 35
+        ClusterConfig:
+          InstanceType: t3.small.search
+          InstanceCount: 1
+          DedicatedMasterEnabled: false
+          ZoneAwarenessEnabled: false
+        EngineVersion: OpenSearch_2.19
+        DomainEndpointOptions:
+          EnforceHTTPS: true
+        NodeToNodeEncryptionOptions:
+          Enabled: true
+        EncryptionAtRestOptions:
+          Enabled: true
+        AdvancedSecurityOptions:
+          Enabled: true # enables fine-grained access control
+          InternalUserDatabaseEnabled: true
+          # When deploying to a new environment for this first time, the master user
+          # must be set. Uncomment this, deploy, and then re-comment it before deploying
+          # again to an existing deployment
+          MasterUserOptions:
+            MasterUserName: admin
+            MasterUserPassword: ${env:OPENSEARCH_MASTER_USER_PASSWORD}
+        AccessPolicies:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: "Allow"
+              Principal: { "AWS": "*" }
+              Action: "es:ESHttp*"
+              Resource: "arn:aws:es:${aws:region}:${aws:accountId}:domain/${self:service}-${self:provider.stage}/*"
+  Outputs:
+    OpenSearchEndpoint:
+      Value:
+        Fn::GetAtt: [OpenSearchInstance, DomainEndpoint]
+      Export:
+        Name: ${self:service}-${self:provider.stage}-os-endpoint
+
+plugins:
+  - serverless-offline
